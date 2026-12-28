@@ -3,3 +3,4 @@ pandas>=2.0,<3.0
 numpy>=1.26,<2.0
 pytz
 yfinance>=0.2.40
+matplotlib

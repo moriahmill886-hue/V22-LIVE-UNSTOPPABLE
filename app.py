@@ -367,10 +367,9 @@ with col_b:
             df_bt, src_bt, _ = load_v22("GBPUSD", "1h", api_hash)
             res = run_backtest(df_bt, "GBPUSD")
             st.json(res["metrics"])
-            st.write("Equity Curve:")
-            st.write(res["equity"])
+            st.text("Equity Last 5: " + str(res["equity"][-5:]))
             if res["trades"]:
-                st.write(pd.DataFrame(res["trades"]).tail(15))
+                st.text(pd.DataFrame(res["trades"]).tail(15).to_string())
 st.divider()
 st.header("🔑 How To Go LIVE In 2 Minutes")
 st.markdown("1. Go to twelvedata.com -> Sign Up Free -> Copy API Key. 2. In Streamlit Cloud -> Settings -> Secrets -> Paste TWELVE_DATA_API_KEY. 3. Save -> App go reboot -> You go see LIVE_TWELVEDATA.")

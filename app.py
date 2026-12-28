@@ -1,13 +1,16 @@
-# OMEGA V22 - COMPLETE AND FIXED
+# OMEGA V23 - WITH TIMEFRAME + LIVE CHART
 import os, json, hashlib, urllib.request, urllib.parse
 from datetime import datetime
 import numpy as np
 import pandas as pd
 import pytz
 import streamlit as st
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
 
-st.set_page_config(page_title="OMEGA V22 LIVE", layout="wide", page_icon="🌊")
+st.set_page_config(page_title="OMEGA V23 LIVE", layout="wide", page_icon="🌊")
 LAGOS_TZ = pytz.timezone("Africa/Lagos")
 
 
@@ -18,6 +21,7 @@ MARKETS = {
     "BTCUSD": {"td": "BTC/USD", "yf": "BTC-USD", "friction": 0.12},
     "NAS100": {"td": "NDX", "yf": "^NDX", "friction": 0.08},
 }
+TFS = {"15m": "15min", "1h": "1h", "4h": "4h"}
 
 
 def get_key(name):
@@ -28,7 +32,7 @@ def get_key(name):
     return str(v or os.getenv(name, "")).strip()
 
 
-def make_demo(symbol="GBPUSD", n=320, tf="1h"):
+def make_demo(symbol="GBPUSD", n=320, tf="15m"):
     rng = np.random.default_rng(22)
     base = 1.32
     if symbol == "EURUSD":
@@ -40,10 +44,10 @@ def make_demo(symbol="GBPUSD", n=320, tf="1h"):
     if symbol == "NAS100":
         base = 21000.0
     freq = "15min"
-    if tf == "4h":
-        freq = "4h"
     if tf == "1h":
         freq = "1h"
+    if tf == "4h":
+        freq = "4h"
     idx = pd.date_range(end=datetime.now(LAGOS_TZ), periods=n, freq=freq)
     close = base + np.cumsum(rng.normal(0, base * 0.001, n))
     o = np.roll(close, 1)
@@ -78,16 +82,14 @@ def fetch_twelvedata(symbol, tf, api_key):
     if not api_key:
         return None, "NO_KEY"
     spec = MARKETS[symbol]
-    interval = "15min"
-    if tf == "1h":
-        interval = "1h"
+    interval = TFS.get(tf, "15min")
     try:
         params = urllib.parse.urlencode({"symbol": spec["td"], "interval": interval, "outputsize": 320, "timezone": "UTC", "apikey": api_key})
         url = "https://api.twelvedata.com/time_series?" + params
-        req = urllib.request.Request(url, headers={"User-Agent": "OMEGA-V22"})
+        req = urllib.request.Request(url, headers={"User-Agent": "OMEGA-V23"})
         with urllib.request.urlopen(req, timeout=5) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
-    except Exception as e:
+    except Exception:
         return None, "TD_TIMEOUT"
     if not isinstance(payload, dict):
         return None, "TD_BAD"
@@ -114,10 +116,12 @@ def fetch_yahoo(symbol, tf):
         import yfinance as yf
         spec = MARKETS[symbol]
         period = "14d"
-        if tf == "1h":
-            period = "180d"
         interval = "15m"
         if tf == "1h":
+            period = "180d"
+            interval = "1h"
+        if tf == "4h":
+            period = "180d"
             interval = "1h"
         raw = yf.download(spec["yf"], period=period, interval=interval, progress=False, auto_adjust=False, threads=False)
         if raw is None or raw.empty:
@@ -127,13 +131,15 @@ def fetch_yahoo(symbol, tf):
         df = sanitize(raw)
         if df is None:
             return None, "YF_SCHEMA"
+        if tf == "4h":
+            df = df.resample("4h").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
         return df, "LIVE_YAHOO"
     except Exception:
         return None, "YF_ERR"
 
 
 @st.cache_data(ttl=120, show_spinner=False)
-def load_v22(symbol, tf, api_key_hash):
+def load_v23(symbol, tf, api_key_hash):
     api_key = get_key("TWELVE_DATA_API_KEY")
     df, src = fetch_twelvedata(symbol, tf, api_key)
     if df is not None and len(df) >= 100:
@@ -182,21 +188,21 @@ def get_regime(df):
         return "NO_DATA"
 
 
-def evaluate(df_m15, df_h1, symbol):
+def evaluate(df_main, df_confirm, symbol):
     try:
-        if df_m15 is None or len(df_m15) < 50:
-            return {"signal": "NO_TRADE", "reason": "M15_SHORT", "score": 0}
-        df_m = add_ind(df_m15)
+        if df_main is None or len(df_main) < 50:
+            return {"signal": "NO_TRADE", "reason": "MAIN_SHORT", "score": 0}
+        df_m = add_ind(df_main)
         regime_m = get_regime(df_m)
-        regime_h1 = "UNKNOWN"
-        if df_h1 is not None:
-            regime_h1 = get_regime(add_ind(df_h1))
+        regime_c = "UNKNOWN"
+        if df_confirm is not None:
+            regime_c = get_regime(add_ind(df_confirm))
         if regime_m in ("CHOP_DO_NOT_TRADE", "RANGE", "NO_DATA"):
-            return {"signal": "NO_TRADE", "reason": "REGIME_" + regime_m, "score": 0}
-        up = regime_m == "UPTREND" and regime_h1 in ("UPTREND", "UNKNOWN")
-        down = regime_m == "DOWNTREND" and regime_h1 in ("DOWNTREND", "UNKNOWN")
+            return {"signal": "NO_TRADE", "reason": "REGIME_" + regime_m, "score": 0, "regime": regime_m, "regime_h1": regime_c}
+        up = regime_m == "UPTREND" and regime_c in ("UPTREND", "UNKNOWN")
+        down = regime_m == "DOWNTREND" and regime_c in ("DOWNTREND", "UNKNOWN")
         if not up and not down:
-            return {"signal": "NO_TRADE", "reason": "NO_CONFLUENCE", "score": 0}
+            return {"signal": "NO_TRADE", "reason": "NO_CONFLUENCE", "score": 0, "regime": regime_m, "regime_h1": regime_c}
         last = df_m.iloc[-1]
         atr = float(last["ATR"]) if pd.notna(last["ATR"]) else 0
         adx = float(last["ADX"]) if pd.notna(last["ADX"]) else 0
@@ -211,7 +217,7 @@ def evaluate(df_m15, df_h1, symbol):
         if down and last["Close"] < rl:
             sig = "SELL"
         if sig == "NO_TRADE":
-            return {"signal": "NO_TRADE", "reason": "NO_RETEST", "score": 0}
+            return {"signal": "NO_TRADE", "reason": "NO_RETEST", "score": 0, "regime": regime_m, "regime_h1": regime_c}
         sl_m = 1.0
         tp_m = 2.2
         if adx >= 30:
@@ -234,143 +240,88 @@ def evaluate(df_m15, df_h1, symbol):
         score = 78
         if adx > 28:
             score = 88
-        return {"signal": sig, "score": score, "entry": entry, "sl": float(sl), "tp": float(tp), "atr": atr, "adx": adx, "regime": regime_m, "regime_h1": regime_h1, "net_r": round(float(net_r), 2), "reason": "OK_V22_LIVE"}
-    except Exception as e:
+        return {"signal": sig, "score": score, "entry": entry, "sl": float(sl), "tp": float(tp), "atr": atr, "adx": adx, "regime": regime_m, "regime_h1": regime_c, "net_r": round(float(net_r), 2), "reason": "OK_V23_LIVE"}
+    except Exception:
         return {"signal": "NO_TRADE", "reason": "ENGINE_ERR", "score": 0}
 
 
-def run_backtest(df, symbol):
-    try:
-        spec = MARKETS[symbol]
-        dfi = add_ind(df.copy())
-        dfi = dfi[~dfi.index.duplicated(keep="last")].sort_index()
-        balance = 1000.0
-        peak = balance
-        max_dd = 0.0
-        trades = []
-        equity = [balance]
-        open_t = None
-        for i in range(100, len(dfi)):
-            if open_t is not None:
-                bar = dfi.iloc[i]
-                exit_p = None
-                res = None
-                if open_t["side"] == "BUY":
-                    if bar["Low"] <= open_t["sl"]:
-                        exit_p = open_t["sl"]
-                        res = "LOSS"
-                    else:
-                        if bar["High"] >= open_t["tp"]:
-                            exit_p = open_t["tp"]
-                            res = "WIN"
-                if open_t["side"] == "SELL":
-                    if bar["High"] >= open_t["sl"]:
-                        exit_p = open_t["sl"]
-                        res = "LOSS"
-                    else:
-                        if bar["Low"] <= open_t["tp"]:
-                            exit_p = open_t["tp"]
-                            res = "WIN"
-                if exit_p is not None:
-                    if res == "WIN":
-                        pnl_r = abs(open_t["tp"] - open_t["entry"]) / abs(open_t["entry"] - open_t["sl"]) - spec["friction"]
-                    else:
-                        pnl_r = -1.0 - spec["friction"]
-                    pnl_money = pnl_r * open_t["risk_money"] - 3.0
-                    balance = balance + pnl_money
-                    if balance > peak:
-                        peak = balance
-                    dd = 0
-                    if peak > 0:
-                        dd = (peak - balance) / peak * 100
-                    if dd > max_dd:
-                        max_dd = dd
-                    trades.append({"time": str(dfi.index[i])[:16], "side": open_t["side"], "entry": round(open_t["entry"], 5), "exit": round(float(exit_p), 5), "result": res, "pnl_r": round(float(pnl_r), 2), "balance": round(float(balance), 2)})
-                    equity.append(balance)
-                    open_t = None
-                    if dd >= 15:
-                        break
-                continue
-            window = dfi.iloc[:i+1]
-            if len(window) > 320:
-                window = window.iloc[-320:]
-            regime = get_regime(add_ind(window))
-            if regime != "UPTREND" and regime != "DOWNTREND":
-                continue
-            last = window.iloc[-1]
-            atr = 0
-            if "ATR" in window.columns and pd.notna(last["ATR"]):
-                atr = float(last["ATR"])
-            if atr <= 0:
-                continue
-            rh = window["High"].iloc[-20:-1].max()
-            rl = window["Low"].iloc[-20:-1].min()
-            sig = "NO_TRADE"
-            if regime == "UPTREND" and last["Close"] > rh:
-                sig = "BUY"
-            if regime == "DOWNTREND" and last["Close"] < rl:
-                sig = "SELL"
-            if sig == "NO_TRADE":
-                continue
-            entry2 = float(last["Close"])
-            if sig == "BUY":
-                sl2 = entry2 - atr * 1.2
-                tp2 = entry2 + atr * 2.8
-            else:
-                sl2 = entry2 + atr * 1.2
-                tp2 = entry2 - atr * 2.8
-            open_t = {"side": sig, "entry": entry2, "sl": sl2, "tp": tp2, "risk_money": balance * 0.01}
-        if not trades:
-            return {"metrics": {"total_trades": 0, "verdict": "NO TRADES - SNIPER PATIENT"}, "trades": [], "equity": equity}
-        dft = pd.DataFrame(trades)
-        wins = dft[dft["result"] == "WIN"]
-        losses = dft[dft["result"] == "LOSS"]
-        pf = 999.0
-        if len(losses) > 0 and abs(losses["pnl_r"].sum()) > 0:
-            pf = wins["pnl_r"].sum() / abs(losses["pnl_r"].sum())
-        metrics = {"total_trades": len(dft), "win_rate_pct": round(len(wins) / len(dft) * 100, 2), "profit_factor": round(float(pf), 2), "expectancy_r": round(float(dft["pnl_r"].mean()), 3), "max_drawdown_pct": round(float(max_dd), 2), "final_balance": round(float(balance), 2), "return_pct": round((balance - 1000) / 10, 2), "verdict": "PASS" if dft["pnl_r"].mean() > 0 else "FAIL"}
-        return {"metrics": metrics, "trades": trades, "equity": equity}
-    except Exception as e:
-        return {"metrics": {"error": str(e)}, "trades": [], "equity": [1000]}
+def draw_chart(df, symbol, tf, result):
+    fig, ax = plt.subplots(figsize=(10, 4))
+    fig.patch.set_facecolor("#0a0f1e")
+    ax.set_facecolor("#0a0f1e")
+    d = add_ind(df.tail(120))
+    x = range(len(d))
+    for i in x:
+        o = d["Open"].iloc[i]
+        c = d["Close"].iloc[i]
+        h = d["High"].iloc[i]
+        l = d["Low"].iloc[i]
+        col = "#00ff88" if c >= o else "#ff3355"
+        ax.plot([i, i], [l, h], color=col, linewidth=1)
+        ax.plot([i, i], [o, c], color=col, linewidth=3)
+    ax.plot(x, d["EMA50"], color="#ffcc00", linewidth=1, label="EMA50")
+    ax.plot(x, d["EMA200"], color="#00ccff", linewidth=1, label="EMA200")
+    if result and "entry" in result:
+        ax.axhline(result["entry"], color="white", linestyle="--", linewidth=1)
+        ax.axhline(result["sl"], color="#ff3355", linestyle="--", linewidth=1)
+        ax.axhline(result["tp"], color="#00ff88", linestyle="--", linewidth=1)
+    ax.set_title(symbol + " " + tf + " LIVE | Last: " + str(round(float(d["Close"].iloc[-1]), 5)), color="white")
+    ax.tick_params(colors="white", labelsize=8)
+    ax.legend(facecolor="#0a0f1e", labelcolor="white", fontsize=8)
+    ax.grid(True, alpha=0.15)
+    plt.tight_layout()
+    return fig
 
 
-st.title("🌊 OMEGA V22 - LIVE & UNSTOPPABLE")
-st.caption("V22 FIXED | TwelveData LIVE First | Built for Mish - Kano")
+# ===== SIDEBAR LIKE V9 =====
+st.sidebar.title("⚙️ GOD SETTINGS")
+sym = st.sidebar.selectbox("Symbol", list(MARKETS.keys()), index=1)
+tf = st.sidebar.selectbox("Timeframe", ["15m", "1h", "4h"], index=0)
+st.sidebar.caption("15m = fast, 1h = confirm, 4h = big trend")
 api_key = get_key("TWELVE_DATA_API_KEY")
 if api_key:
-    st.success("🔑 TwelveData Key Found - LIVE MODE ACTIVE")
+    st.sidebar.success("🔑 LIVE MODE ACTIVE")
 else:
-    st.warning("⚠️ No TwelveData Key in Secrets - App will use Yahoo / Demo. Add key for real LIVE price.")
-sym = st.selectbox("Pair", list(MARKETS.keys()), index=1)
-col_a, col_b = st.columns(2)
-with col_a:
-    if st.button("🎯 SCAN LIVE SETUP", type="primary", use_container_width=True):
-        with st.spinner("Fetching LIVE price from TwelveData..."):
-            api_hash = hashlib.md5(api_key.encode()).hexdigest()[:8] if api_key else "nokey"
-            df_m15, src_m15, live_m15 = load_v22(sym, "15m", api_hash)
-            df_h1, src_h1, live_h1 = load_v22(sym, "1h", api_hash)
-            st.caption("M15 Source: " + src_m15 + " | H1 Source: " + src_h1 + " | Bars: " + str(len(df_m15)))
-            if "LIVE" in src_m15:
-                st.success("🟢 LIVE PRICE - Real market data")
-            if "DEMO" in src_m15:
-                st.info("🟡 DEMO DATA - Add TwelveData key for LIVE")
-            result = evaluate(df_m15, df_h1, sym)
-            st.json(result)
-            if result["signal"] == "BUY" or result["signal"] == "SELL":
-                st.success("🎯 " + result["signal"] + " @ " + str(round(result["entry"], 5)) + " | SL " + str(round(result["sl"], 5)) + " | TP " + str(round(result["tp"], 5)))
-            else:
-                st.info("No Trade: " + result["reason"] + " - Patience is godly.")
-with col_b:
-    if st.button("📊 RUN BACKTEST", use_container_width=True):
-        with st.spinner("Running backtest..."):
-            api_hash = hashlib.md5(api_key.encode()).hexdigest()[:8] if api_key else "nokey"
-            df_bt, src_bt, _ = load_v22("GBPUSD", "1h", api_hash)
-            res = run_backtest(df_bt, "GBPUSD")
-            st.json(res["metrics"])
-            st.text("Equity Last 5: " + str(res["equity"][-5:]))
-            if res["trades"]:
-                st.text(pd.DataFrame(res["trades"]).tail(15).to_string())
+    st.sidebar.warning("No Key - Yahoo / Demo")
+
+
+st.title("🌊 OMEGA V23 - LIVE CHART + SCAN")
+st.caption("V23 | Pick Symbol + Timeframe for left, chart go follow am")
+
+
+if st.sidebar.button("🎯 SCAN LIVE SETUP", type="primary", use_container_width=True):
+    with st.spinner("Fetching LIVE price..."):
+        api_hash = hashlib.md5(api_key.encode()).hexdigest()[:8] if api_key else "nokey"
+        confirm_tf = "1h"
+        if tf == "15m":
+            confirm_tf = "1h"
+        if tf == "1h":
+            confirm_tf = "4h"
+        if tf == "4h":
+            confirm_tf = "4h"
+        df_main, src_main, _ = load_v23(sym, tf, api_hash)
+        if confirm_tf == tf:
+            df_conf = df_main
+            src_conf = src_main
+        else:
+            df_conf, src_conf, _ = load_v23(sym, confirm_tf, api_hash)
+        st.caption("Main: " + tf + " Source: " + src_main + " | Confirm: " + confirm_tf + " Source: " + src_conf + " | Bars: " + str(len(df_main)))
+        if "LIVE" in src_main:
+            st.success("🟢 LIVE PRICE - " + sym + " " + tf)
+        if "DEMO" in src_main:
+            st.info("🟡 DEMO DATA")
+        result = evaluate(df_main, df_conf, sym)
+        st.json(result)
+        fig = draw_chart(df_main, sym, tf, result)
+        st.pyplot(fig)
+        plt.close(fig)
+        if result["signal"] == "BUY" or result["signal"] == "SELL":
+            st.success("🎯 " + result["signal"] + " @ " + str(round(result["entry"], 5)) + " | SL " + str(round(result["sl"], 5)) + " | TP " + str(round(result["tp"], 5)))
+        else:
+            st.info("No Trade: " + result["reason"] + " - Patience is godly.")
+else:
+    st.info("👈 For left, pick Symbol + Timeframe, then press SCAN LIVE SETUP. Chart go show for here.")
+
+
 st.divider()
-st.header("🔑 How To Go LIVE In 2 Minutes")
-st.markdown("1. Go to twelvedata.com -> Sign Up Free -> Copy API Key. 2. In Streamlit Cloud -> Settings -> Secrets -> Paste TWELVE_DATA_API_KEY. 3. Save -> App go reboot -> You go see LIVE_TWELVEDATA.")
-st.caption("V22 - Fail-safe: TwelveData -> Yahoo -> Demo. Past performance does not guarantee future results.")
+st.caption("V23 - 15m confirm with 1h, 1h confirm with 4h. Past performance does not guarantee future results.")

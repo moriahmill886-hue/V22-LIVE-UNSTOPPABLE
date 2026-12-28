@@ -201,4 +201,177 @@ def evaluate(df_m15, df_h1, symbol):
         atr = float(last["ATR"]) if pd.notna(last["ATR"]) else 0
         adx = float(last["ADX"]) if pd.notna(last["ADX"]) else 0
         if atr <= 0:
-            return {"signal": "NO
+            return {"signal": "NO_TRADE", "reason": "ATR_ZERO", "score": 0}
+        spec = MARKETS[symbol]
+        rh = df_m["High"].iloc[-20:-1].max()
+        rl = df_m["Low"].iloc[-20:-1].min()
+        sig = "NO_TRADE"
+        if up and last["Close"] > rh:
+            sig = "BUY"
+        if down and last["Close"] < rl:
+            sig = "SELL"
+        if sig == "NO_TRADE":
+            return {"signal": "NO_TRADE", "reason": "NO_RETEST", "score": 0}
+        sl_m = 1.0
+        tp_m = 2.2
+        if adx >= 30:
+            sl_m = 1.4
+            tp_m = 2.8
+        entry = float(last["Close"])
+        if sig == "BUY":
+            sl = entry - atr * sl_m
+            tp = entry + atr * tp_m
+        else:
+            sl = entry + atr * sl_m
+            tp = entry - atr * tp_m
+        risk = abs(entry - sl)
+        reward = abs(tp - entry)
+        net_r = 0
+        if risk > 0:
+            net_r = (reward / risk) - spec["friction"]
+        if net_r < 1.5:
+            return {"signal": "NO_TRADE", "reason": "FRICTION_KILL", "score": 0}
+        score = 78
+        if adx > 28:
+            score = 88
+        return {"signal": sig, "score": score, "entry": entry, "sl": float(sl), "tp": float(tp), "atr": atr, "adx": adx, "regime": regime_m, "regime_h1": regime_h1, "net_r": round(float(net_r), 2), "reason": "OK_V22_LIVE"}
+    except Exception as e:
+        return {"signal": "NO_TRADE", "reason": "ENGINE_ERR", "score": 0}
+
+
+def run_backtest(df, symbol):
+    try:
+        spec = MARKETS[symbol]
+        dfi = add_ind(df.copy())
+        dfi = dfi[~dfi.index.duplicated(keep="last")].sort_index()
+        balance = 1000.0
+        peak = balance
+        max_dd = 0.0
+        trades = []
+        equity = [balance]
+        open_t = None
+        for i in range(100, len(dfi)):
+            if open_t is not None:
+                bar = dfi.iloc[i]
+                exit_p = None
+                res = None
+                if open_t["side"] == "BUY":
+                    if bar["Low"] <= open_t["sl"]:
+                        exit_p = open_t["sl"]
+                        res = "LOSS"
+                    else:
+                        if bar["High"] >= open_t["tp"]:
+                            exit_p = open_t["tp"]
+                            res = "WIN"
+                if open_t["side"] == "SELL":
+                    if bar["High"] >= open_t["sl"]:
+                        exit_p = open_t["sl"]
+                        res = "LOSS"
+                    else:
+                        if bar["Low"] <= open_t["tp"]:
+                            exit_p = open_t["tp"]
+                            res = "WIN"
+                if exit_p is not None:
+                    if res == "WIN":
+                        pnl_r = abs(open_t["tp"] - open_t["entry"]) / abs(open_t["entry"] - open_t["sl"]) - spec["friction"]
+                    else:
+                        pnl_r = -1.0 - spec["friction"]
+                    pnl_money = pnl_r * open_t["risk_money"] - 3.0
+                    balance = balance + pnl_money
+                    if balance > peak:
+                        peak = balance
+                    dd = 0
+                    if peak > 0:
+                        dd = (peak - balance) / peak * 100
+                    if dd > max_dd:
+                        max_dd = dd
+                    trades.append({"time": str(dfi.index[i])[:16], "side": open_t["side"], "entry": round(open_t["entry"], 5), "exit": round(float(exit_p), 5), "result": res, "pnl_r": round(float(pnl_r), 2), "balance": round(float(balance), 2)})
+                    equity.append(balance)
+                    open_t = None
+                    if dd >= 15:
+                        break
+                continue
+            window = dfi.iloc[:i+1]
+            if len(window) > 320:
+                window = window.iloc[-320:]
+            regime = get_regime(add_ind(window))
+            if regime != "UPTREND" and regime != "DOWNTREND":
+                continue
+            last = window.iloc[-1]
+            atr = 0
+            if "ATR" in window.columns and pd.notna(last["ATR"]):
+                atr = float(last["ATR"])
+            if atr <= 0:
+                continue
+            rh = window["High"].iloc[-20:-1].max()
+            rl = window["Low"].iloc[-20:-1].min()
+            sig = "NO_TRADE"
+            if regime == "UPTREND" and last["Close"] > rh:
+                sig = "BUY"
+            if regime == "DOWNTREND" and last["Close"] < rl:
+                sig = "SELL"
+            if sig == "NO_TRADE":
+                continue
+            entry2 = float(last["Close"])
+            if sig == "BUY":
+                sl2 = entry2 - atr * 1.2
+                tp2 = entry2 + atr * 2.8
+            else:
+                sl2 = entry2 + atr * 1.2
+                tp2 = entry2 - atr * 2.8
+            open_t = {"side": sig, "entry": entry2, "sl": sl2, "tp": tp2, "risk_money": balance * 0.01}
+        if not trades:
+            return {"metrics": {"total_trades": 0, "verdict": "NO TRADES - SNIPER PATIENT"}, "trades": [], "equity": equity}
+        dft = pd.DataFrame(trades)
+        wins = dft[dft["result"] == "WIN"]
+        losses = dft[dft["result"] == "LOSS"]
+        pf = 999.0
+        if len(losses) > 0 and abs(losses["pnl_r"].sum()) > 0:
+            pf = wins["pnl_r"].sum() / abs(losses["pnl_r"].sum())
+        metrics = {"total_trades": len(dft), "win_rate_pct": round(len(wins) / len(dft) * 100, 2), "profit_factor": round(float(pf), 2), "expectancy_r": round(float(dft["pnl_r"].mean()), 3), "max_drawdown_pct": round(float(max_dd), 2), "final_balance": round(float(balance), 2), "return_pct": round((balance - 1000) / 10, 2), "verdict": "PASS" if dft["pnl_r"].mean() > 0 else "FAIL"}
+        return {"metrics": metrics, "trades": trades, "equity": equity}
+    except Exception as e:
+        return {"metrics": {"error": str(e)}, "trades": [], "equity": [1000]}
+
+
+st.title("🌊 OMEGA V22 - LIVE & UNSTOPPABLE")
+st.caption("V22 FIXED | TwelveData LIVE First | Built for Mish - Kano")
+api_key = get_key("TWELVE_DATA_API_KEY")
+if api_key:
+    st.success("🔑 TwelveData Key Found - LIVE MODE ACTIVE")
+else:
+    st.warning("⚠️ No TwelveData Key in Secrets - App will use Yahoo / Demo. Add key for real LIVE price.")
+sym = st.selectbox("Pair", list(MARKETS.keys()), index=1)
+col_a, col_b = st.columns(2)
+with col_a:
+    if st.button("🎯 SCAN LIVE SETUP", type="primary", use_container_width=True):
+        with st.spinner("Fetching LIVE price from TwelveData..."):
+            api_hash = hashlib.md5(api_key.encode()).hexdigest()[:8] if api_key else "nokey"
+            df_m15, src_m15, live_m15 = load_v22(sym, "15m", api_hash)
+            df_h1, src_h1, live_h1 = load_v22(sym, "1h", api_hash)
+            st.caption("M15 Source: " + src_m15 + " | H1 Source: " + src_h1 + " | Bars: " + str(len(df_m15)))
+            if "LIVE" in src_m15:
+                st.success("🟢 LIVE PRICE - Real market data")
+            if "DEMO" in src_m15:
+                st.info("🟡 DEMO DATA - Add TwelveData key for LIVE")
+            result = evaluate(df_m15, df_h1, sym)
+            st.json(result)
+            if result["signal"] == "BUY" or result["signal"] == "SELL":
+                st.success("🎯 " + result["signal"] + " @ " + str(round(result["entry"], 5)) + " | SL " + str(round(result["sl"], 5)) + " | TP " + str(round(result["tp"], 5)))
+            else:
+                st.info("No Trade: " + result["reason"] + " - Patience is godly.")
+with col_b:
+    if st.button("📊 RUN BACKTEST", use_container_width=True):
+        with st.spinner("Running backtest..."):
+            api_hash = hashlib.md5(api_key.encode()).hexdigest()[:8] if api_key else "nokey"
+            df_bt, src_bt, _ = load_v22("GBPUSD", "1h", api_hash)
+            res = run_backtest(df_bt, "GBPUSD")
+            st.json(res["metrics"])
+            st.write("Equity Curve:")
+            st.write(res["equity"])
+            if res["trades"]:
+                st.write(pd.DataFrame(res["trades"]).tail(15))
+st.divider()
+st.header("🔑 How To Go LIVE In 2 Minutes")
+st.markdown("1. Go to twelvedata.com -> Sign Up Free -> Copy API Key. 2. In Streamlit Cloud -> Settings -> Secrets -> Paste TWELVE_DATA_API_KEY. 3. Save -> App go reboot -> You go see LIVE_TWELVEDATA.")
+st.caption("V22 - Fail-safe: TwelveData -> Yahoo -> Demo. Past performance does not guarantee future results.")
